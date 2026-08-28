@@ -119,3 +119,147 @@ If you find this repository useful, please consider citing our work :pencil: and
   year      = {2026},
 }
 ```
+
+---
+
+## Full PascalVOC evaluation with the rank prefilter
+
+This fork adds a reproduction harness for the paper's PascalVOC segmentation
+protocol, extends the wrapper to Qwen3-VL, GLM-4.6V and the LLaVA-OneVision
+family, and adds one optional change to Eq. 5.
+
+### The rank prefilter
+
+Eq. 5 scores an attention head by `topk_norm(., k=1)` — its single tallest
+image cell. A head whose map is one isolated spike therefore scores as highly as
+a head that has found the object. The prefilter replaces each per-(token, layer,
+head) image map by the **k-th order statistic of each cell's 3×3
+neighbourhood** before Eq. 5 sees it, which an isolated cell cannot survive (its
+neighbourhood holds 8 small values) but a coherent region can. `S_img` is then
+rescaled per (token, layer) by
+`median_heads(S_img_orig) / median_heads(S_img_filt)`, because `S_text` lives on
+the 1-D token sequence and receives no matching operation — without the rescale
+the subtraction in Eq. 5 compares a filtered quantity against an unfiltered one.
+
+Eq. 5 and Eq. 6 are otherwise unmodified. It is off by default: with no
+`map_filter` this is DEX-AR exactly as published.
+
+```python
+out = wrapper.compute_dexar(image, prompt=prompt, map_filter="rank:2")
+```
+
+`rank:0` is erosion, `rank:4` the median, `rank:8` dilation. `rank:1` and
+`rank:2` are the useful settings; above the median the maps collapse back to
+chance. `rank:k:noscale` ablates the `S_img` rescale.
+
+### Environments
+
+The models do not share a transformers version, and neither version runs all of
+them. Two conda envs, both Python 3.10 and torch 2.13.0+cu130:
+
+| env | transformers | models |
+|---|---|---|
+| `dexar` | 4.57.6 | LLaVA-1.5, BakLLaVA, Qwen3-VL, **LLaVA-OneVision-1.5** |
+| `dexar-tf5` | 5.15.1 | **GLM-4.6V-Flash**, **LLaVA-OneVision-2** |
+
+Why each model is pinned where it is:
+
+- **GLM-4.6V-Flash** — its config targets transformers 5 and omits
+  `rope_scaling`, so it cannot load on 4.57.
+- **LLaVA-OneVision-2** — needs transformers 5; its encoder dereferences
+  `patch_positions`, which the 4.x path does not pass through.
+- **LLaVA-OneVision-1.5** — ships transformers-4 modeling code. Transformers 5
+  dropped the `'default'` key from `ROPE_INIT_FUNCTIONS`, which its
+  `RotaryEmbedding` indexes unconditionally, so it must stay on 4.57.
+- **Qwen3-VL / LLaVA-1.5** — run on either; the two envs were verified to give
+  identical VOC metrics on BakLLaVA.
+
+```bash
+conda create -n dexar     python=3.10 && conda activate dexar
+pip install -e . && pip install "transformers==4.57.6" accelerate
+
+conda create -n dexar-tf5 python=3.10 && conda activate dexar-tf5
+pip install -e . && pip install "transformers==5.15.1" accelerate
+```
+
+`attn_implementation="eager"` is required and is set by the wrapper: the fused
+attention kernels never materialise the probability matrix DEX-AR
+differentiates through.
+
+### Data
+
+PascalVOC 2012 (the `val` segmentation split, 1449 images). Point `VOC_ROOT` at
+the directory holding `ImageSets/`, `JPEGImages/` and `SegmentationClass/`:
+
+```bash
+export VOC_ROOT=/path/to/VOCdevkit/VOC2012
+```
+
+No path in this repo is hardcoded. `DEXAR_REPO` overrides the repo root if a
+script is run from elsewhere; every other setting is an environment variable.
+
+### Running one evaluation
+
+```bash
+MODEL=Qwen/Qwen3-VL-8B-Instruct \
+IMG_SIZE=native \        # or a pixel count, e.g. 336 for LLaVA-1.5
+LAYER_INDEX=0 \          # 0 = all layers, the paper's Eq. 5
+MAP_FILTER=rank:2 \      # omit for DEX-AR as published
+LIMIT=0 \                # 0 = the whole val split; use 2 for a smoke test
+TAG_SUFFIX=_full1449 \
+  python experiments/eval_masks.py
+```
+
+Results land in `results/<tag>/` as `metrics.txt` and `per_image.json`. The
+protocol is the paper's: the model **free-runs** from "Classify the image."
+(segmentation is not teacher-forced), ground truth is the union of every object
+present, soft-IoU is threshold-free, IoU takes the best of 20 thresholds, and
+EPG is `SAM/SA`. All metrics ×100.
+
+Other knobs: `DROP_DELTA=1` sets the Eq. 6 token weights `δᵗ` to 1 (keep it off
+— dropping `δᵗ` costs SNR), `TEXT_SET` selects the `S_text` token set
+(`all_non_image` is the published one), `MAX_NEW_TOKENS`, `N_THRESH`, `PROMPT`,
+`RESULTS_DIR`.
+
+### Running the full sweep
+
+One Slurm job per (model, arm); each smoke-tests on 2 images before committing
+to the split. Edit the `#SBATCH` partition line for your cluster.
+
+```bash
+mkdir -p logs
+export VOC_ROOT=/path/to/VOCdevkit/VOC2012
+for spec in \
+  "Qwen/Qwen3-VL-8B-Instruct                     dexar     native qwen3vl" \
+  "lmms-lab/LLaVA-OneVision-1.5-8B-Instruct      dexar     native ov15"    \
+  "lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct dexar-tf5 native ov2"    \
+  "zai-org/GLM-4.6V-Flash                        dexar-tf5 native glm"     ; do
+  set -- $spec
+  for ARM in baseline rank2; do
+    sbatch --job-name="voc-$4-$ARM" \
+      --export=ALL,MODEL=$1,ENV=$2,IMG_SIZE=$3,ARM=$ARM slurm/voc_full.sbatch
+  done
+done
+```
+
+`ARM=baseline` is DEX-AR as published; `ARM=rank2` / `ARM=rank1` set the
+prefilter. Run both — a prefilter number is only readable against the
+as-published number **on the same images**, since every one of these metrics
+moves with object area.
+
+### Reading the results
+
+```bash
+python experiments/voc_nulls.py     # chance lines for this split (CPU, ~10 min)
+python experiments/voc_table.py     # the cross-model table
+python experiments/compare_arms.py <baseline_dir> <arm_dir>   # paired stats
+```
+
+`voc_nulls.py` matters. On the 1449-image split a **random smooth map** scores
+soft-IoU 18.41 / IoU 25.46 / EPG 25.24 / SNR −0.01, and a **uniform map** scores
+25.24 on all three of the paper's metrics. Soft-IoU and EPG both rise with
+object area, so neither separates signal from noise on its own; quote every
+number against these lines, and prefer SNR, which is the only one of the four
+with a defined zero. `compare_arms.py` reports per-image paired differences, a
+bootstrap CI, a sign-flip permutation p, and the gain split by object area — an
+intervention that merely spreads map mass shows a gain that grows with area.
